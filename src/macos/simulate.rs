@@ -475,6 +475,18 @@ impl VirtualInput {
         }
     }
 
+    // The modifier keys this input has pressed and not released. An application that replaces
+    // its `VirtualInput` while a modifier is down passes this to the new one with
+    // `set_held_modifiers`: the key is still down, and without the record the new input would
+    // stamp the following keys as unmodified.
+    pub fn held_modifiers(&self) -> u64 {
+        self.held_modifiers.load(Ordering::Relaxed)
+    }
+
+    pub fn set_held_modifiers(&self, held: u64) {
+        self.held_modifiers.store(held, Ordering::Relaxed);
+    }
+
     pub fn simulate(&self, event_type: &EventType) -> Result<(), SimulateError> {
         unsafe {
             if let Some(cg_event) = convert_native_with_source(event_type, self.source.clone()) {
@@ -690,5 +702,18 @@ mod tests {
             CAPS_LOCK | SHIFT | SYSTEM_EVENT_FLAG,
         );
         assert_eq!(flags, CAPS_LOCK | SYSTEM_EVENT_FLAG);
+    }
+
+    #[test]
+    fn held_modifiers_carry_over_to_a_new_input() {
+        let old = virtual_input();
+        stamped(&old, &EventType::KeyPress(crate::Key::ShiftLeft), 0);
+        let input = virtual_input();
+        input.set_held_modifiers(old.held_modifiers());
+        let flags = stamped(&input, &EventType::KeyPress(crate::Key::KeyA), 0);
+        assert_eq!(flags & (SHIFT | LEFT_SHIFT), SHIFT | LEFT_SHIFT);
+        stamped(&input, &EventType::KeyRelease(crate::Key::ShiftLeft), SHIFT);
+        let flags = stamped(&input, &EventType::KeyPress(crate::Key::KeyA), SHIFT);
+        assert_eq!(flags & (SHIFT | LEFT_SHIFT), 0);
     }
 }
