@@ -3,8 +3,9 @@ use crate::macos::common::*;
 use crate::rdev::{Event, GrabError};
 use cocoa::base::nil;
 use cocoa::foundation::NSAutoreleasePool;
+use core_foundation::{base::CFRelease, runloop::CFRunLoopSourceInvalidate};
 use core_graphics::event::{CGEventTapLocation, CGEventType};
-use std::os::raw::c_void;
+use std::{cell::Cell, os::raw::c_void};
 
 static mut GLOBAL_CALLBACK: Option<Box<dyn FnMut(Event) -> Option<Event>>> = None;
 
@@ -12,8 +13,16 @@ unsafe extern "C" fn raw_callback(
     _proxy: CGEventTapProxy,
     _type: CGEventType,
     cg_event: CGEventRef,
-    _user_info: *mut c_void,
+    user_info: *mut c_void,
 ) -> CGEventRef {
+    if let CGEventType::TapDisabledByTimeout = _type {
+        // Only the grab run loop calls us, and it invalidates the source before returning.
+        let tap = *user_info.cast::<CFMachPortRef>();
+        CGEventTapEnable(tap, true);
+        log::warn!("macOS event tap disabled by timeout; requested re-enable, pending key-up events may be lost");
+        return cg_event;
+    }
+
     // println!("Event ref {:?}", cg_event_ptr);
     // let cg_event: CGEvent = transmute_copy::<*mut c_void, CGEvent>(&cg_event_ptr);
     if let Ok(mut state) = KEYBOARD_STATE.lock() {
@@ -50,19 +59,22 @@ where
     unsafe {
         GLOBAL_CALLBACK = Some(Box::new(callback));
         let _pool = NSAutoreleasePool::new(nil);
+        let tap_context = Cell::<CFMachPortRef>::new(std::ptr::null());
         let tap = CGEventTapCreate(
             CGEventTapLocation::Session, // HID, Session, AnnotatedSession,
             kCGHeadInsertEventTap,
             CGEventTapOption::Default,
             kCGEventMaskForAllEvents,
             raw_callback,
-            nil,
+            tap_context.as_ptr().cast(),
         );
         if tap.is_null() {
             return Err(GrabError::EventTapError);
         }
+        tap_context.set(tap);
         let _loop = CFMachPortCreateRunLoopSource(nil, tap, 0);
         if _loop.is_null() {
+            CFRelease(tap);
             return Err(GrabError::LoopSourceError);
         }
 
@@ -71,6 +83,9 @@ where
 
         CGEventTapEnable(tap, true);
         CFRunLoopRun();
+        CFRunLoopSourceInvalidate(_loop.cast());
+        CFRelease(_loop.cast());
+        CFRelease(tap);
     }
     Ok(())
 }
@@ -83,4 +98,39 @@ pub fn exit_grab() -> Result<(), GrabError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+
+    extern "C" {
+        fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
+    }
+
+    #[test]
+    fn timeout_reenables_disabled_grab_tap() {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let event = CGEventRef::new(source).unwrap();
+        unsafe {
+            // A mouse-only listener needs no keyboard access and never runs a loop.
+            let tap = CGEventTapCreate(
+                CGEventTapLocation::Session,
+                kCGHeadInsertEventTap,
+                CGEventTapOption::ListenOnly,
+                1 << CGEventType::MouseMoved as u64,
+                raw_callback,
+                nil,
+            );
+            assert!(!tap.is_null(), "failed to create the test event tap");
+            CGEventTapEnable(tap, false);
+            assert!(!CGEventTapIsEnabled(tap));
+            let context = std::ptr::from_ref(&tap).cast_mut().cast();
+            raw_callback(nil, CGEventType::TapDisabledByTimeout, event, context);
+            let enabled = CGEventTapIsEnabled(tap);
+            CFRelease(tap);
+            assert!(enabled, "the event tap stayed disabled after a timeout");
+        }
+    }
 }
