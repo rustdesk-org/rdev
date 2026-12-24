@@ -4,15 +4,30 @@ use crate::rdev::{Event, GrabError};
 use cocoa::base::nil;
 use cocoa::foundation::NSAutoreleasePool;
 use core_foundation::base::CFRelease;
-use core_graphics::event::{CGEventTapLocation, CGEventType};
+use core_graphics::{
+    event::{CGEventFlags, CGEventTapLocation, CGEventType},
+    event_source::CGEventSourceStateID,
+};
 use std::{cell::Cell, os::raw::c_void};
 
 extern "C" {
     // core-foundation-sys 0.8.3 does not expose this function.
     fn CFMachPortInvalidate(port: CFMachPortRef);
+    fn CGEventSourceFlagsState(state: CGEventSourceStateID) -> CGEventFlags;
 }
 
 static mut GLOBAL_CALLBACK: Option<Box<dyn FnMut(Event) -> Option<Event>>> = None;
+
+unsafe fn current_modifier_flags() -> CGEventFlags {
+    let state = CGEventSourceStateID::CombinedSessionState;
+    let mut flags = CGEventSourceFlagsState(state);
+    // Quartz can retain key identifiers from the last event, including Fn for F1-F19.
+    flags.remove(CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagHelp);
+    if !CGEventSourceKeyState(state, crate::kVK_Function) {
+        flags.remove(CGEventFlags::CGEventFlagSecondaryFn);
+    }
+    flags
+}
 
 unsafe extern "C" fn raw_callback(
     _proxy: CGEventTapProxy,
@@ -24,6 +39,11 @@ unsafe extern "C" fn raw_callback(
         // Only the grab run loop calls us, and it invalidates the tap before returning.
         let tap = *user_info.cast::<CFMachPortRef>();
         CGEventTapEnable(tap, true);
+        // A missed release can invert the next FlagsChanged event. Never wait on listen().
+        match KEYBOARD_STATE.try_lock() {
+            Ok(_guard) => LAST_FLAGS = current_modifier_flags(),
+            Err(err) => log::warn!("Cannot refresh macOS modifier flags after timeout: {err}"),
+        }
         log::warn!("macOS event tap disabled by timeout; requested re-enable, pending key-up events may be lost");
         return cg_event;
     }
@@ -108,7 +128,8 @@ pub fn exit_grab() -> Result<(), GrabError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+    use crate::{kVK_Shift, EventType, Key};
+    use core_graphics::event_source::CGEventSource;
 
     extern "C" {
         fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
@@ -117,7 +138,7 @@ mod tests {
     #[test]
     fn timeout_reenables_disabled_grab_tap() {
         let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
-        let event = CGEventRef::new(source).unwrap();
+        let event = CGEventRef::new_keyboard_event(source, kVK_Shift, true).unwrap();
         unsafe {
             // A mouse-only listener needs no keyboard access and never runs a loop.
             let tap = CGEventTapCreate(
@@ -131,11 +152,28 @@ mod tests {
             assert!(!tap.is_null(), "failed to create the test event tap");
             CGEventTapEnable(tap, false);
             assert!(!CGEventTapIsEnabled(tap));
+            // Command was released while the tap was disabled.
+            let previous = {
+                let _guard = KEYBOARD_STATE.lock().unwrap();
+                let previous = LAST_FLAGS;
+                LAST_FLAGS = CGEventFlags::CGEventFlagCommand;
+                previous
+            };
             let context = std::ptr::from_ref(&tap).cast_mut().cast();
-            raw_callback(nil, CGEventType::TapDisabledByTimeout, event, context);
+            let event = raw_callback(nil, CGEventType::TapDisabledByTimeout, event, context);
             let enabled = CGEventTapIsEnabled(tap);
             CFRelease(tap);
+            let flags = CGEventSourceFlagsState(CGEventSourceStateID::CombinedSessionState);
+            event.set_flags(flags | CGEventFlags::CGEventFlagShift);
+            let mut state = KEYBOARD_STATE.lock().unwrap();
+            let next = convert(CGEventType::FlagsChanged, &event, state.as_mut().unwrap());
+            LAST_FLAGS = previous;
+            drop(state);
             assert!(enabled, "the event tap stayed disabled after a timeout");
+            assert_eq!(
+                next.unwrap().event_type,
+                EventType::KeyPress(Key::ShiftLeft)
+            );
         }
     }
 }
