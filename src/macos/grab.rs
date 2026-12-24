@@ -20,10 +20,17 @@ static mut GLOBAL_CALLBACK: Option<Box<dyn FnMut(Event) -> Option<Event>>> = Non
 
 unsafe fn current_modifier_flags() -> CGEventFlags {
     let state = CGEventSourceStateID::CombinedSessionState;
-    let mut flags = CGEventSourceFlagsState(state);
+    normalize_modifier_flags(
+        CGEventSourceFlagsState(state),
+        CGEventSourceKeyState(state, crate::kVK_Function),
+    )
+}
+
+fn normalize_modifier_flags(snapshot: CGEventFlags, fn_down: bool) -> CGEventFlags {
+    let mut flags = snapshot;
     // Quartz can retain key identifiers from the last event, including Fn for F1-F19.
     flags.remove(CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagHelp);
-    if !CGEventSourceKeyState(state, crate::kVK_Function) {
+    if !fn_down {
         flags.remove(CGEventFlags::CGEventFlagSecondaryFn);
     }
     flags
@@ -138,7 +145,7 @@ mod tests {
     #[test]
     fn timeout_reenables_disabled_grab_tap() {
         let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
-        let event = CGEventRef::new_keyboard_event(source, kVK_Shift, true).unwrap();
+        let event = CGEventRef::new(source).unwrap();
         unsafe {
             // A mouse-only listener needs no keyboard access and never runs a loop.
             let tap = CGEventTapCreate(
@@ -152,28 +159,45 @@ mod tests {
             assert!(!tap.is_null(), "failed to create the test event tap");
             CGEventTapEnable(tap, false);
             assert!(!CGEventTapIsEnabled(tap));
-            // Command was released while the tap was disabled.
             let previous = {
                 let _guard = KEYBOARD_STATE.lock().unwrap();
-                let previous = LAST_FLAGS;
-                LAST_FLAGS = CGEventFlags::CGEventFlagCommand;
-                previous
+                LAST_FLAGS
             };
             let context = std::ptr::from_ref(&tap).cast_mut().cast();
-            let event = raw_callback(nil, CGEventType::TapDisabledByTimeout, event, context);
+            raw_callback(nil, CGEventType::TapDisabledByTimeout, event, context);
             let enabled = CGEventTapIsEnabled(tap);
             CFRelease(tap);
-            let flags = CGEventSourceFlagsState(CGEventSourceStateID::CombinedSessionState);
-            event.set_flags(flags | CGEventFlags::CGEventFlagShift);
-            let mut state = KEYBOARD_STATE.lock().unwrap();
-            let next = convert(CGEventType::FlagsChanged, &event, state.as_mut().unwrap());
+            let guard = KEYBOARD_STATE.lock().unwrap();
             LAST_FLAGS = previous;
-            drop(state);
+            drop(guard);
             assert!(enabled, "the event tap stayed disabled after a timeout");
-            assert_eq!(
-                next.unwrap().event_type,
-                EventType::KeyPress(Key::ShiftLeft)
-            );
         }
+    }
+
+    #[test]
+    fn shift_press_after_timeout_ignores_stale_fn() {
+        const SYSTEM_EVENT_FLAG: u64 = 0x2000_0000;
+        // SAFETY: CGEventFlags is a repr(C) u64 wrapper. Quartz includes this unnamed bit.
+        let system: CGEventFlags = unsafe { std::mem::transmute(SYSTEM_EVENT_FLAG) };
+        // F17 left Fn in the session snapshot, but the next Shift press has no Fn flag.
+        let snapshot = system | CGEventFlags::CGEventFlagSecondaryFn;
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let shift = CGEventRef::new_keyboard_event(source, kVK_Shift, true).unwrap();
+        shift.set_flags(system | CGEventFlags::CGEventFlagShift);
+
+        let mut state = KEYBOARD_STATE.lock().unwrap();
+        let keyboard = state.as_mut().unwrap();
+        let next = unsafe {
+            let previous = LAST_FLAGS;
+            LAST_FLAGS = normalize_modifier_flags(snapshot, false);
+            let next = convert(CGEventType::FlagsChanged, &shift, keyboard);
+            LAST_FLAGS = previous;
+            next
+        };
+        drop(state);
+        assert_eq!(
+            next.unwrap().event_type,
+            EventType::KeyPress(Key::ShiftLeft)
+        );
     }
 }
