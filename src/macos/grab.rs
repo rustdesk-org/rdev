@@ -19,7 +19,7 @@ extern "C" {
 static mut GLOBAL_CALLBACK: Option<Box<dyn FnMut(Event) -> Option<Event>>> = None;
 
 unsafe fn current_modifier_flags() -> CGEventFlags {
-    let state = CGEventSourceStateID::CombinedSessionState;
+    let state = CGEventSourceStateID::HIDSystemState;
     normalize_modifier_flags(
         CGEventSourceFlagsState(state),
         CGEventSourceKeyState(state, crate::kVK_Function),
