@@ -3,9 +3,14 @@ use crate::macos::common::*;
 use crate::rdev::{Event, GrabError};
 use cocoa::base::nil;
 use cocoa::foundation::NSAutoreleasePool;
-use core_foundation::{base::CFRelease, runloop::CFRunLoopSourceInvalidate};
+use core_foundation::base::CFRelease;
 use core_graphics::event::{CGEventTapLocation, CGEventType};
 use std::{cell::Cell, os::raw::c_void};
+
+extern "C" {
+    // core-foundation-sys 0.8.3 does not expose this function.
+    fn CFMachPortInvalidate(port: CFMachPortRef);
+}
 
 static mut GLOBAL_CALLBACK: Option<Box<dyn FnMut(Event) -> Option<Event>>> = None;
 
@@ -16,7 +21,7 @@ unsafe extern "C" fn raw_callback(
     user_info: *mut c_void,
 ) -> CGEventRef {
     if let CGEventType::TapDisabledByTimeout = _type {
-        // Only the grab run loop calls us, and it invalidates the source before returning.
+        // Only the grab run loop calls us, and it invalidates the tap before returning.
         let tap = *user_info.cast::<CFMachPortRef>();
         CGEventTapEnable(tap, true);
         log::warn!("macOS event tap disabled by timeout; requested re-enable, pending key-up events may be lost");
@@ -83,7 +88,7 @@ where
 
         CGEventTapEnable(tap, true);
         CFRunLoopRun();
-        CFRunLoopSourceInvalidate(_loop.cast());
+        CFMachPortInvalidate(tap);
         CFRelease(_loop.cast());
         CFRelease(tap);
     }
