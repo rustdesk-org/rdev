@@ -143,6 +143,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn timeout_reenables_disabled_grab_tap() {
         let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
         let event = CGEventRef::new(source).unwrap();
@@ -159,28 +160,35 @@ mod tests {
             assert!(!tap.is_null(), "failed to create the test event tap");
             CGEventTapEnable(tap, false);
             assert!(!CGEventTapIsEnabled(tap));
+            let transient = CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagHelp;
             let previous = {
                 let _guard = KEYBOARD_STATE.lock().unwrap();
-                LAST_FLAGS
+                let previous = LAST_FLAGS;
+                LAST_FLAGS = transient;
+                previous
             };
             let context = std::ptr::from_ref(&tap).cast_mut().cast();
             raw_callback(nil, CGEventType::TapDisabledByTimeout, event, context);
             let enabled = CGEventTapIsEnabled(tap);
             CFRelease(tap);
             let guard = KEYBOARD_STATE.lock().unwrap();
+            let refreshed = LAST_FLAGS;
             LAST_FLAGS = previous;
             drop(guard);
             assert!(enabled, "the event tap stayed disabled after a timeout");
+            assert!(!refreshed.intersects(transient));
         }
     }
 
     #[test]
+    #[serial_test::serial]
     fn shift_press_after_timeout_ignores_stale_fn() {
         const SYSTEM_EVENT_FLAG: u64 = 0x2000_0000;
         // SAFETY: CGEventFlags is a repr(C) u64 wrapper. Quartz includes this unnamed bit.
         let system: CGEventFlags = unsafe { std::mem::transmute(SYSTEM_EVENT_FLAG) };
         // F17 left Fn in the session snapshot, but the next Shift press has no Fn flag.
         let snapshot = system | CGEventFlags::CGEventFlagSecondaryFn;
+        let normalized = normalize_modifier_flags(snapshot, false);
         let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
         let shift = CGEventRef::new_keyboard_event(source, kVK_Shift, true).unwrap();
         shift.set_flags(system | CGEventFlags::CGEventFlagShift);
@@ -189,7 +197,7 @@ mod tests {
         let keyboard = state.as_mut().unwrap();
         let next = unsafe {
             let previous = LAST_FLAGS;
-            LAST_FLAGS = normalize_modifier_flags(snapshot, false);
+            LAST_FLAGS = normalized;
             let next = convert(CGEventType::FlagsChanged, &shift, keyboard);
             LAST_FLAGS = previous;
             next
@@ -199,5 +207,6 @@ mod tests {
             next.unwrap().event_type,
             EventType::KeyPress(Key::ShiftLeft)
         );
+        assert_eq!(normalized, system);
     }
 }
