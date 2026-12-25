@@ -19,6 +19,8 @@ extern "C" {
 static mut GLOBAL_CALLBACK: Option<Box<dyn FnMut(Event) -> Option<Event>>> = None;
 
 unsafe fn current_modifier_flags() -> CGEventFlags {
+    // The session can miss an Fn press swallowed by grab(). HID sees it before
+    // filtering, but can miss modifiers posted directly to the session.
     let state = CGEventSourceStateID::HIDSystemState;
     normalize_modifier_flags(
         CGEventSourceFlagsState(state),
@@ -29,6 +31,7 @@ unsafe fn current_modifier_flags() -> CGEventFlags {
 fn normalize_modifier_flags(snapshot: CGEventFlags, fn_down: bool) -> CGEventFlags {
     let mut flags = snapshot;
     // Quartz can retain key identifiers from the last event, including Fn for F1-F19.
+    // Preserve unnamed bits because convert() compares the entire flag value.
     flags.remove(CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagHelp);
     if !fn_down {
         flags.remove(CGEventFlags::CGEventFlagSecondaryFn);
@@ -43,10 +46,14 @@ unsafe extern "C" fn raw_callback(
     user_info: *mut c_void,
 ) -> CGEventRef {
     if let CGEventType::TapDisabledByTimeout = _type {
-        // Only the grab run loop calls us, and it invalidates the tap before returning.
+        // SAFETY: grab() fills this slot before starting the run loop and invalidates
+        // the tap before the slot goes out of scope.
         let tap = *user_info.cast::<CFMachPortRef>();
         CGEventTapEnable(tap, true);
-        // A missed release can invert the next FlagsChanged event. Never wait on listen().
+        // convert() treats flags < LAST_FLAGS as a release. If the tap missed Cmd up,
+        // the lower Shift flag would make the next Shift press look like a release.
+        // Clearing LAST_FLAGS would misread Cmd up as a press if Cmd was still held.
+        // Refresh without waiting for listen() to release the keyboard lock.
         match KEYBOARD_STATE.try_lock() {
             Ok(_guard) => LAST_FLAGS = current_modifier_flags(),
             Err(err) => log::warn!("Cannot refresh macOS modifier flags after timeout: {err}"),
@@ -91,6 +98,8 @@ where
     unsafe {
         GLOBAL_CALLBACK = Some(Box::new(callback));
         let _pool = NSAutoreleasePool::new(nil);
+        // Quartz gives raw_callback a proxy, but CGEventTapEnable needs the tap itself.
+        // Pass the cell's address as user_info and fill it when CGEventTapCreate returns.
         let tap_context = Cell::<CFMachPortRef>::new(std::ptr::null());
         let tap = CGEventTapCreate(
             CGEventTapLocation::Session, // HID, Session, AnnotatedSession,
@@ -106,6 +115,7 @@ where
         tap_context.set(tap);
         let _loop = CFMachPortCreateRunLoopSource(nil, tap, 0);
         if _loop.is_null() {
+            // CFRelease alone can leave even an unscheduled tap registered.
             CFMachPortInvalidate(tap);
             CFRelease(tap);
             return Err(GrabError::LoopSourceError);
