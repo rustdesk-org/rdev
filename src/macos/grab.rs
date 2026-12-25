@@ -106,6 +106,7 @@ where
         tap_context.set(tap);
         let _loop = CFMachPortCreateRunLoopSource(nil, tap, 0);
         if _loop.is_null() {
+            CFMachPortInvalidate(tap);
             CFRelease(tap);
             return Err(GrabError::LoopSourceError);
         }
@@ -170,6 +171,7 @@ mod tests {
             let context = std::ptr::from_ref(&tap).cast_mut().cast();
             raw_callback(nil, CGEventType::TapDisabledByTimeout, event, context);
             let enabled = CGEventTapIsEnabled(tap);
+            CFMachPortInvalidate(tap);
             CFRelease(tap);
             let guard = KEYBOARD_STATE.lock().unwrap();
             let refreshed = LAST_FLAGS;
